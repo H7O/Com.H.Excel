@@ -798,6 +798,527 @@ public class ExcelTests : IDisposable
     }
 
     #endregion
+
+    #region Headers and columns — a value belongs to the header that sits above it
+
+    // In a grid passed to BuildGrid, NoCell leaves the cell out of the sheet XML altogether,
+    // which is what Excel does for a cell that was never touched. EmptyCell writes a cell
+    // element that holds nothing, which is what Excel does for a cell that only has formatting.
+    private const string? NoCell = null;
+    private const string EmptyCell = "";
+
+    private static string?[] Cells(params string?[] cells) => cells;
+
+    // Writes a one-sheet workbook ("Sheet1") from a grid of text.
+    // excelStyle: true writes it the way Excel does: every cell carries its reference (r="B2")
+    // and text goes through the shared-strings table.
+    // excelStyle: false writes it the way this library's own WriteExcel does: no references and
+    // the text stored in the cell. A cell's column is then only its position in the row, so
+    // NoCell cannot be used to leave a gap.
+    private static void BuildGrid(string path, bool excelStyle, params string?[][] grid)
+    {
+        using var doc = SpreadsheetDocument.Create(path, SpreadsheetDocumentType.Workbook);
+        var workbookPart = doc.AddWorkbookPart();
+        workbookPart.Workbook = new Workbook();
+        var worksheetPart = workbookPart.AddNewPart<WorksheetPart>();
+
+        var sharedStrings = new List<string>();
+        var sheetData = new SheetData();
+        for (int r = 0; r < grid.Length; r++)
+        {
+            var row = new Row();
+            if (excelStyle) row.RowIndex = (uint)(r + 1);
+            for (int c = 0; c < grid[r].Length; c++)
+            {
+                string? text = grid[r][c];
+                if (text is null) continue;
+
+                var cell = new Cell();
+                if (excelStyle) cell.CellReference = $"{(char)('A' + c)}{r + 1}";
+                if (text.Length > 0 && excelStyle)
+                {
+                    if (!sharedStrings.Contains(text)) sharedStrings.Add(text);
+                    cell.DataType = new EnumValue<CellValues>(CellValues.SharedString);
+                    cell.CellValue = new CellValue(sharedStrings.IndexOf(text).ToString());
+                }
+                else if (text.Length > 0)
+                {
+                    cell.DataType = new EnumValue<CellValues>(CellValues.String);
+                    cell.CellValue = new CellValue(text);
+                }
+                row.Append(cell);
+            }
+            sheetData.Append(row);
+        }
+        worksheetPart.Worksheet = new Worksheet(sheetData);
+
+        if (excelStyle)
+        {
+            var sharedStringPart = workbookPart.AddNewPart<SharedStringTablePart>();
+            // xml:space="preserve" is what Excel writes to keep the spaces around a text
+            sharedStringPart.SharedStringTable = new SharedStringTable(
+                sharedStrings.Select(s => new SharedStringItem(
+                    new Text(s) { Space = SpaceProcessingModeValues.Preserve })));
+        }
+
+        var sheets = workbookPart.Workbook.AppendChild(new Sheets());
+        sheets.Append(new Sheet
+        {
+            Id = workbookPart.GetIdOfPart(worksheetPart),
+            SheetId = 1,
+            Name = "Sheet1"
+        });
+        workbookPart.Workbook.Save();
+    }
+
+    // Reads Sheet1 through one of the two dynamic entry points, so that every case below is
+    // checked against both ParseExcelSheet and ParseExcel.
+    private static List<IDictionary<string, object?>> ReadDynamic(
+        string path, bool allSheets, bool noHeaders = false)
+    {
+        using var fs = File.OpenRead(path);
+        IEnumerable<dynamic> rows = allSheets
+            ? fs.ParseExcel(noHeaders)["Sheet1"]
+            : fs.ParseExcelSheet("Sheet1", noHeaders);
+        return rows.Select(row => (IDictionary<string, object?>)row).ToList();
+    }
+
+    // The row has exactly these headers, in column order, each with this value.
+    private static void AssertRow(
+        IDictionary<string, object?> row, params (string Header, object? Value)[] expected)
+    {
+        Assert.Equal(expected.Select(e => e.Header), row.Keys);
+        foreach (var (header, value) in expected)
+            Assert.Equal(value, row[header]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EmptyHeaderCell_ColumnUnderItIsSkipped_AndLaterColumnsKeepTheirHeaders(bool allSheets)
+    {
+        // Reported from a downstream app: the reader packed the headers that had text into a
+        // list and then counted along that list, so "ignored" came back as City, "Lisbon" as
+        // Country, and "PT" was lost. Nothing was thrown.
+        var path = Path.Combine(_tempFolder, "header_empty_cell.xlsx");
+        BuildGrid(path, excelStyle: true,
+            Cells("Name", EmptyCell, "City", "Country"),
+            Cells("Ann", "ignored", "Lisbon", "PT"));
+
+        var rows = ReadDynamic(path, allSheets);
+
+        Assert.Single(rows);
+        AssertRow(rows[0], ("Name", "Ann"), ("City", "Lisbon"), ("Country", "PT"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MissingHeaderCell_ColumnUnderItIsSkipped_AndLaterColumnsKeepTheirHeaders(bool allSheets)
+    {
+        // The same sheet, but the header row's XML has no element at all for B1.
+        var path = Path.Combine(_tempFolder, "header_missing_cell.xlsx");
+        BuildGrid(path, excelStyle: true,
+            Cells("Name", NoCell, "City", "Country"),
+            Cells("Ann", "ignored", "Lisbon", "PT"),
+            Cells("Bo", NoCell, "Oslo", "NO"));
+
+        var rows = ReadDynamic(path, allSheets);
+
+        Assert.Equal(2, rows.Count);
+        AssertRow(rows[0], ("Name", "Ann"), ("City", "Lisbon"), ("Country", "PT"));
+        AssertRow(rows[1], ("Name", "Bo"), ("City", "Oslo"), ("Country", "NO"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HeadersStartingInColumnB_AreMatchedToTheirOwnColumns(bool allSheets)
+    {
+        var path = Path.Combine(_tempFolder, "header_starts_in_b.xlsx");
+        BuildGrid(path, excelStyle: true,
+            Cells(NoCell, "City", "Country"),
+            Cells(NoCell, "Lisbon", "PT"),
+            Cells("stray", "Oslo", "NO"));
+
+        var rows = ReadDynamic(path, allSheets);
+
+        Assert.Equal(2, rows.Count);
+        AssertRow(rows[0], ("City", "Lisbon"), ("Country", "PT"));
+        AssertRow(rows[1], ("City", "Oslo"), ("Country", "NO"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EmptyHeaderCell_InFileWithoutCellReferences_IsMatchedByPosition(bool allSheets)
+    {
+        // Files written by this library's own WriteExcel carry no cell references, so a
+        // cell's column is its position in the row.
+        var path = Path.Combine(_tempFolder, "header_empty_cell_no_refs.xlsx");
+        BuildGrid(path, excelStyle: false,
+            Cells("Name", EmptyCell, "City", "Country"),
+            Cells("Ann", "ignored", "Lisbon", "PT"));
+
+        var rows = ReadDynamic(path, allSheets);
+
+        Assert.Single(rows);
+        AssertRow(rows[0], ("Name", "Ann"), ("City", "Lisbon"), ("Country", "PT"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SparseDataRows_UnderFullHeaderRow_GiveNullForTheMissingCells(bool allSheets)
+    {
+        var path = Path.Combine(_tempFolder, "sparse_data_rows.xlsx");
+        BuildGrid(path, excelStyle: true,
+            Cells("A", "B", "C", "D"),
+            Cells("a1", NoCell, "c1", "d1"),
+            Cells(NoCell, NoCell, NoCell, "d2"),
+            Cells("a3", EmptyCell, "c3", "d3"));
+
+        var rows = ReadDynamic(path, allSheets);
+
+        Assert.Equal(3, rows.Count);
+        AssertRow(rows[0], ("A", "a1"), ("B", null), ("C", "c1"), ("D", "d1"));
+        AssertRow(rows[1], ("A", null), ("B", null), ("C", null), ("D", "d2"));
+        AssertRow(rows[2], ("A", "a3"), ("B", null), ("C", "c3"), ("D", "d3"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RowThatEndsEarly_StillHasEveryHeader(bool allSheets)
+    {
+        // Excel writes nothing for the untouched cells at the end of a row. Such a row used
+        // to come back without those keys, so reading row.C threw a RuntimeBinderException,
+        // while an untouched cell in the middle of a row read as null.
+        var path = Path.Combine(_tempFolder, "row_ends_early.xlsx");
+        BuildGrid(path, excelStyle: true,
+            Cells("A", "B", "C"),
+            Cells("a1"),
+            Cells("a2", "b2", "c2"));
+
+        var rows = ReadDynamic(path, allSheets);
+
+        Assert.Equal(2, rows.Count);
+        AssertRow(rows[0], ("A", "a1"), ("B", null), ("C", null));
+        AssertRow(rows[1], ("A", "a2"), ("B", "b2"), ("C", "c2"));
+    }
+
+    [Fact]
+    public void RowThatEndsEarly_CanBeReadThroughDynamic()
+    {
+        var path = Path.Combine(_tempFolder, "row_ends_early_dynamic.xlsx");
+        BuildGrid(path, excelStyle: true,
+            Cells("A", "B", "C"),
+            Cells("a1"));
+
+        using var fs = File.OpenRead(path);
+        var rows = fs.ParseExcelSheet().ToList();
+
+        Assert.Single(rows);
+        Assert.Equal("a1", (string)rows[0].A);
+        Assert.Null((object?)rows[0].C);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RepeatedHeader_ThrowsAndNamesTheHeaderAndBothColumns(bool allSheets)
+    {
+        var path = Path.Combine(_tempFolder, "repeated_header.xlsx");
+        BuildGrid(path, excelStyle: true,
+            Cells("Name", "City", "Name"),
+            Cells("Ann", "Lisbon", "Bo"));
+
+        var ex = Assert.Throws<InvalidDataException>(() => ReadDynamic(path, allSheets));
+
+        Assert.Contains("'Name'", ex.Message);
+        Assert.Contains("column A", ex.Message);
+        Assert.Contains("column C", ex.Message);
+        Assert.Contains("'Sheet1'", ex.Message);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WrittenByThisLibrary_NullCells_ReadBackUnderTheirOwnHeaders(bool allSheets)
+    {
+        // Pins down the fallback for cells that carry no reference.
+        var data = new List<object>
+        {
+            new { A = "a1", B = "b1", C = "c1", D = "d1" },
+            new { A = "a2", B = (string?)null, C = "c2", D = (string?)null },
+            new { A = (string?)null, B = (string?)null, C = (string?)null, D = "d3" },
+        };
+        var path = Path.Combine(_tempFolder, "own_writer_nulls.xlsx");
+        data.ToExcelFile(path);
+
+        var rows = ReadDynamic(path, allSheets);
+
+        Assert.Equal(3, rows.Count);
+        AssertRow(rows[0], ("A", "a1"), ("B", "b1"), ("C", "c1"), ("D", "d1"));
+        AssertRow(rows[1], ("A", "a2"), ("B", null), ("C", "c2"), ("D", null));
+        AssertRow(rows[2], ("A", null), ("B", null), ("C", null), ("D", "d3"));
+    }
+
+    [Theory]
+    [InlineData("openpyxl_header_gap.xlsx", false)]
+    [InlineData("openpyxl_header_gap.xlsx", true)]
+    [InlineData("openpyxl_header_styled_blank.xlsx", false)]
+    [InlineData("openpyxl_header_styled_blank.xlsx", true)]
+    public void ReadOpenpyxlFile_HeaderRowWithGap_KeepsColumnsUnderTheirHeaders(string fixture, bool allSheets)
+    {
+        // openpyxl_header_gap.xlsx has no element for B1. In openpyxl_header_styled_blank.xlsx
+        // the header row is bold, so B1 is written as an element that holds nothing.
+        var rows = ReadDynamic(FixturePath(fixture), allSheets);
+
+        Assert.Equal(2, rows.Count);
+        AssertRow(rows[0], ("Name", "Ann"), ("City", "Lisbon"), ("Country", "PT"));
+        AssertRow(rows[1], ("Name", "Bo"), ("City", "Oslo"), ("Country", "NO"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReadOpenpyxlFile_HeadersStartingInColumnB_AreMatchedToTheirOwnColumns(bool allSheets)
+    {
+        var rows = ReadDynamic(FixturePath("openpyxl_header_starts_in_b.xlsx"), allSheets);
+
+        Assert.Equal(2, rows.Count);
+        AssertRow(rows[0], ("City", "Lisbon"), ("Country", "PT"));
+        AssertRow(rows[1], ("City", "Oslo"), ("Country", "NO"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NoHeaders_ReturnsEveryRow_WithOneKeyPerColumn(bool allSheets)
+    {
+        // The number of column_N keys used to be taken from the number of rows (rows - 1),
+        // so this sheet came back with column_0 only.
+        var path = Path.Combine(_tempFolder, "no_headers.xlsx");
+        BuildGrid(path, excelStyle: true,
+            Cells("a1", "b1", "c1"),
+            Cells("a2", "b2", "c2"));
+
+        var rows = ReadDynamic(path, allSheets, noHeaders: true);
+
+        Assert.Equal(2, rows.Count);
+        AssertRow(rows[0], ("column_0", "a1"), ("column_1", "b1"), ("column_2", "c1"));
+        AssertRow(rows[1], ("column_0", "a2"), ("column_1", "b2"), ("column_2", "c2"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NoHeaders_SheetWithOneRow_ReturnsThatRow(bool allSheets)
+    {
+        // One row used to mean zero columns, so nothing was returned.
+        var path = Path.Combine(_tempFolder, "no_headers_one_row.xlsx");
+        BuildGrid(path, excelStyle: true, Cells("a1", "b1"));
+
+        var rows = ReadDynamic(path, allSheets, noHeaders: true);
+
+        Assert.Single(rows);
+        AssertRow(rows[0], ("column_0", "a1"), ("column_1", "b1"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NoHeaders_ColumnsReachTheWidestRow(bool allSheets)
+    {
+        var path = Path.Combine(_tempFolder, "no_headers_ragged.xlsx");
+        BuildGrid(path, excelStyle: true,
+            Cells("a1"),
+            Cells(NoCell, "b2", NoCell, "d2"),
+            Cells("a3", "b3"));
+
+        var rows = ReadDynamic(path, allSheets, noHeaders: true);
+
+        Assert.Equal(3, rows.Count);
+        AssertRow(rows[0], ("column_0", "a1"), ("column_1", null), ("column_2", null), ("column_3", null));
+        AssertRow(rows[1], ("column_0", null), ("column_1", "b2"), ("column_2", null), ("column_3", "d2"));
+        AssertRow(rows[2], ("column_0", "a3"), ("column_1", "b3"), ("column_2", null), ("column_3", null));
+    }
+
+    [Fact]
+    public void NoHeaders_EmptySheet_ReturnsNoRows()
+    {
+        // Used to throw ArgumentOutOfRangeException: the column count came out as -1.
+        var path = Path.Combine(_tempFolder, "no_headers_empty.xlsx");
+        BuildGrid(path, excelStyle: true);
+
+        Assert.Empty(ReadDynamic(path, allSheets: false, noHeaders: true));
+        Assert.Empty(ReadDynamic(path, allSheets: true, noHeaders: true));
+    }
+
+    public class Place
+    {
+        public string? Name { get; set; }
+        public string? City { get; set; }
+        public string? Country { get; set; }
+    }
+
+    [Theory]
+    [InlineData(true)]    // B1 has no element in the header row's XML
+    [InlineData(false)]   // B1 is an element that holds nothing
+    public void TypedParse_HeaderRowWithGap_FillsPropertiesFromTheirOwnColumns(bool headerCellMissing)
+    {
+        var path = Path.Combine(_tempFolder, $"typed_header_gap_{headerCellMissing}.xlsx");
+        BuildGrid(path, excelStyle: true,
+            Cells("Name", headerCellMissing ? NoCell : EmptyCell, "City", "Country"),
+            Cells("Ann", "ignored", "Lisbon", "PT"),
+            Cells("Bo", NoCell, "Oslo", "NO"));
+
+        using var fs = File.OpenRead(path);
+        var rows = fs.ParseExcelSheet<Place>("Sheet1").ToList();
+
+        Assert.Equal(2, rows.Count);
+        Assert.Equal(("Ann", "Lisbon", "PT"), (rows[0].Name, rows[0].City, rows[0].Country));
+        Assert.Equal(("Bo", "Oslo", "NO"), (rows[1].Name, rows[1].City, rows[1].Country));
+    }
+
+    [Fact]
+    public void TypedParse_HeadersStartingInColumnB_FillsPropertiesFromTheirOwnColumns()
+    {
+        using var fs = File.OpenRead(FixturePath("openpyxl_header_starts_in_b.xlsx"));
+        var rows = fs.ParseExcelSheet<Place>("Sheet1").ToList();
+
+        Assert.Equal(2, rows.Count);
+        Assert.Equal(("Lisbon", "PT"), (rows[0].City, rows[0].Country));
+        Assert.Equal(("Oslo", "NO"), (rows[1].City, rows[1].Country));
+        Assert.Null(rows[0].Name);
+    }
+
+    [Fact]
+    public void TypedParse_HeaderWithNoMatchingProperty_IsSkippedWithoutShiftingTheRest()
+    {
+        var path = Path.Combine(_tempFolder, "typed_unknown_header.xlsx");
+        BuildGrid(path, excelStyle: true,
+            Cells("Name", "Unknown", "City", "Country"),
+            Cells("Ann", "ignored", "Lisbon", "PT"));
+
+        using var fs = File.OpenRead(path);
+        var rows = fs.ParseExcelSheet<Place>("Sheet1").ToList();
+
+        Assert.Single(rows);
+        Assert.Equal(("Ann", "Lisbon", "PT"), (rows[0].Name, rows[0].City, rows[0].Country));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HeaderText_IsTrimmed(bool allSheets)
+    {
+        // A space typed after a header cannot be seen in Excel, and a key like "Name " cannot
+        // be reached through dynamic at all. \u00A0 is the non-breaking space that comes along
+        // when a header is pasted from a web page.
+        var path = Path.Combine(_tempFolder, "header_trimmed.xlsx");
+        BuildGrid(path, excelStyle: true,
+            Cells("Name ", "  City", "\u00A0 Country \u00A0", "Post code"),
+            Cells("Ann ", "Lisbon", "PT", "1000-001"));
+
+        var rows = ReadDynamic(path, allSheets);
+
+        Assert.Single(rows);
+        // Only the headers are trimmed, and only at their ends: the space inside "Post code"
+        // stays, and so does the one after the value "Ann ".
+        AssertRow(rows[0],
+            ("Name", "Ann "), ("City", "Lisbon"), ("Country", "PT"), ("Post code", "1000-001"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HeaderText_IsTrimmed_InFileWithoutCellReferences(bool allSheets)
+    {
+        var path = Path.Combine(_tempFolder, "header_trimmed_no_refs.xlsx");
+        BuildGrid(path, excelStyle: false,
+            Cells("Name ", " City"),
+            Cells("Ann", "Lisbon"));
+
+        var rows = ReadDynamic(path, allSheets);
+
+        Assert.Single(rows);
+        AssertRow(rows[0], ("Name", "Ann"), ("City", "Lisbon"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HeaderOfOnlySpaces_CountsAsEmpty_AndItsColumnIsSkipped(bool allSheets)
+    {
+        var path = Path.Combine(_tempFolder, "header_only_spaces.xlsx");
+        BuildGrid(path, excelStyle: true,
+            Cells("Name", "   ", "City"),
+            Cells("Ann", "ignored", "Lisbon"));
+
+        var rows = ReadDynamic(path, allSheets);
+
+        Assert.Single(rows);
+        AssertRow(rows[0], ("Name", "Ann"), ("City", "Lisbon"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HeadersThatDifferOnlyBySpacesAroundThem_CountAsRepeated(bool allSheets)
+    {
+        // Once trimmed, "Name" and "Name " are the same key.
+        var path = Path.Combine(_tempFolder, "repeated_header_after_trim.xlsx");
+        BuildGrid(path, excelStyle: true,
+            Cells("Name", "City", "Name "),
+            Cells("Ann", "Lisbon", "Bo"));
+
+        var ex = Assert.Throws<InvalidDataException>(() => ReadDynamic(path, allSheets));
+
+        Assert.Contains("'Name'", ex.Message);
+        Assert.Contains("column A", ex.Message);
+        Assert.Contains("column C", ex.Message);
+    }
+
+    [Fact]
+    public void TypedParse_HeaderText_IsTrimmedBeforeItIsMatchedToAProperty()
+    {
+        var path = Path.Combine(_tempFolder, "typed_header_trimmed.xlsx");
+        BuildGrid(path, excelStyle: true,
+            Cells("Name ", " city", "\u00A0Country"),
+            Cells("Ann", "Lisbon", "PT"));
+
+        using var fs = File.OpenRead(path);
+        var rows = fs.ParseExcelSheet<Place>("Sheet1").ToList();
+
+        Assert.Single(rows);
+        Assert.Equal(("Ann", "Lisbon", "PT"), (rows[0].Name, rows[0].City, rows[0].Country));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ParseExcelDepricated_FillsPropertiesFromTheirOwnColumns(bool excelStyle)
+    {
+        // On a file with cell references, which is every file Excel writes, this method used
+        // to put each value under the header one column to its right: Name came back null,
+        // City as "Ann" and Country as "Lisbon". It only worked on files without references.
+        var path = Path.Combine(_tempFolder, $"deprecated_reader_{excelStyle}.xlsx");
+        BuildGrid(path, excelStyle,
+            Cells("Name", "City", "Country"),
+            Cells("Ann", "Lisbon", "PT"),
+            Cells("Bo", EmptyCell, "NO"));
+
+        using var fs = File.OpenRead(path);
+        var rows = fs.ParseExcelDepricated<Place>("Sheet1");
+
+        Assert.Equal(2, rows.Count);
+        Assert.Equal(("Ann", "Lisbon", "PT"), (rows[0].Name, rows[0].City, rows[0].Country));
+        Assert.Equal(("Bo", null, "NO"), (rows[1].Name, rows[1].City, rows[1].Country));
+    }
+
+    #endregion
 }
 
 // Helper class for typed parsing test

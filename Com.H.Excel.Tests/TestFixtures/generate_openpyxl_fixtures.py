@@ -12,6 +12,7 @@ from pathlib import Path
 
 from openpyxl import Workbook
 from openpyxl.cell.cell import Cell
+from openpyxl.styles import Font
 
 HERE = Path(__file__).resolve().parent
 
@@ -63,9 +64,56 @@ def write_dates_with_custom_numfmt():
     wb.save(HERE / "openpyxl_dates_custom_numfmt.xlsx")
 
 
+def write_header_gap():
+    # A header row with a cell that was never filled in. openpyxl writes no <c>
+    # element for it, so the header row's xml goes straight from A1 to C1. The
+    # reader used to pack the headers together and then count along them, which
+    # returned column B's data as "City" and column C's as "Country".
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    ws.append(["Name", None, "City", "Country"])
+    ws.append(["Ann", "ignored", "Lisbon", "PT"])
+    ws.append(["Bo", None, "Oslo", "NO"])
+    wb.save(HERE / "openpyxl_header_gap.xlsx")
+
+
+def write_header_styled_blank():
+    # The same sheet, but the whole header row is bold. The styling makes
+    # openpyxl write the empty header as a cell element with no value,
+    # <c r="B1" s="1"/>, which is also what Excel writes for a formatted cell
+    # that holds nothing.
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    ws.append(["Name", None, "City", "Country"])
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+    ws.append(["Ann", "ignored", "Lisbon", "PT"])
+    ws.append(["Bo", None, "Oslo", "NO"])
+    wb.save(HERE / "openpyxl_header_styled_blank.xlsx")
+
+
+def write_header_starting_in_column_b():
+    # Nothing at all in column A: the table starts in B1.
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    ws["B1"] = "City"
+    ws["C1"] = "Country"
+    ws["B2"] = "Lisbon"
+    ws["C2"] = "PT"
+    ws["B3"] = "Oslo"
+    ws["C3"] = "NO"
+    wb.save(HERE / "openpyxl_header_starts_in_b.xlsx")
+
+
 if __name__ == "__main__":
     write_basic_strings()
     write_mixed_types()
     write_empty_middle_cells()
     write_dates_with_custom_numfmt()
+    write_header_gap()
+    write_header_styled_blank()
+    write_header_starting_in_column_b()
     print("Generated fixtures in", HERE)

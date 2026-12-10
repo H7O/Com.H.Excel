@@ -12,8 +12,8 @@
     <Authors>Hussein Al Bayati</Authors>
     <PackageIcon>128x128.jpg</PackageIcon>
     <PackageReadmeFile>nuget.md</PackageReadmeFile>
-    <Version>10.2.0</Version>
-    <PackageReleaseNotes>Numeric cells in dynamic parsing now come back as int/decimal instead of strings. Integer-formatted cells with fractional values fall back to decimal so no precision is lost. Typed parsing via Convert.ChangeType now uses InvariantCulture so decimals work on non-en machines. BREAKING for dynamic consumers casting numeric properties to string — switch to (int)/(decimal) or Convert.ToString.</PackageReleaseNotes>
+    <Version>10.3.0</Version>
+    <PackageReleaseNotes>Fixes values being returned under the wrong header. A value now always belongs to the header in its own column: an empty header cell, or a header row that does not start in column A, no longer shifts the columns to its right. This affected ParseExcelSheet, ParseExcel and ParseExcelSheet&lt;T&gt;. ParseExcelDepricated&lt;T&gt; no longer shifts every column by one on files that carry cell references. With noHeaders: true there is now one column_N key per column; the count used to be taken from the number of rows. CHANGED for dynamic consumers: header text is now trimmed, so a header typed as "Name " gives the key "Name", and a header of only spaces counts as empty. Every row now has every header as a key, with null where the row has no cell, while rows that ended early used to lack their last keys. A repeated header now throws InvalidDataException naming the header and both columns; it used to throw ArgumentException. CHANGED for typed consumers: a header with spaces around it now fills its property, where it used to match nothing.</PackageReleaseNotes>
     <PackageTags>excel, xlsx, openxml, dynamic, ExpandoObject</PackageTags>
     <Description>Easy reading / writing / streaming Excel (xlsx) files.</Description>
     <PackageProjectUrl>https://github.com/H7O/Com.H.Excel</PackageProjectUrl>

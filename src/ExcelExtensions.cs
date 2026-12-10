@@ -36,15 +36,6 @@ namespace Com.H.Excel
             {typeof(DateTime), CellValues.Number },
             };
 
-        private static Dictionary<CellValues, Type> TypeToOpenXmlDic { get; set; }
-        = new Dictionary<CellValues, Type>()
-        {
-            {CellValues.String, typeof(string) },
-            {CellValues.Number, typeof(decimal?)},
-            {CellValues.Boolean, typeof(bool?) },
-            {CellValues.Date, typeof(DateTime?) }
-            };
-
 
         private static CellValues GetOpenXmlType(this Type type)
         {
@@ -53,15 +44,6 @@ namespace Com.H.Excel
                     OpenXmlTypesDic[type];
 
             return CellValues.String;
-        }
-
-        private static Type GetTypeFromOpenXml(this CellValues type)
-        {
-            if (TypeToOpenXmlDic.Keys.Contains(type))
-                return
-                    TypeToOpenXmlDic[type];
-
-            return typeof(string);
         }
 
 
@@ -609,10 +591,15 @@ namespace Com.H.Excel
         /// Reads an excel document and returns multiple excel sheets in the form of dictionary of dynamic collections, where the dictionary
         /// keys represent the sheet name and the dynamic list associated to the sheet name represent the data in a dynamic (ExpandoObject) form
         /// </summary>
+        /// <remarks>
+        /// Each sheet is read the way <see cref="ParseExcelSheet(Stream, string, bool)"/> reads one sheet.
+        /// </remarks>
         /// <param name="inStream">input stream to the excel document</param>
-        /// <param name="noHeaders"></param>
+        /// <param name="noHeaders">true when the first row of each sheet is data. The keys are then
+        /// column_0, column_1 and so on.</param>
         /// <returns>dictionary of dynamic collections, where the dictionary
         /// keys represent the sheet name and the dynamic list associated to the sheet name represent the data in a dynamic (ExpandoObject) form</returns>
+        /// <exception cref="InvalidDataException">A header row has the same header in two columns.</exception>
         public static Dictionary<string, List<dynamic>> ParseExcel(
             this System.IO.Stream inStream, bool noHeaders = false)
         {
@@ -629,73 +616,9 @@ namespace Com.H.Excel
                 Dictionary<string, List<dynamic>> result = new Dictionary<string, List<dynamic>>();
 
                 foreach (var sheet in sheets)
-                {
-                    result.Add(sheet.Key, new List<dynamic>());
-                    if (sheet.Value == null) continue;
+                    result.Add(sheet.Key,
+                        ReadDynamicRows(sheet.Value, workbookPart, sheet.Key, noHeaders).ToList());
 
-                    Dictionary<string, Type> headers = noHeaders ?
-                             Enumerable.Range(0, sheet.Value.Count() - 1)
-                            .Select(x => $"column_{x}")
-                            .ToDictionary(key => key, value => typeof(string))
-                            : sheet.Value.FirstOrDefault()?.Select(x =>
-                             ((Cell)x).GetText(workbookPart))
-                            .Where(x => !string.IsNullOrEmpty(x))
-                            .ToDictionary(key => key, value => typeof(string));
-
-                    if (headers == null || headers.Count < 1) continue;
-                    List<string> headerNames = headers.Keys.ToList();
-
-
-                    foreach (Row row in sheet.Value.Skip(noHeaders ? 0 : 1).Cast<Row>())
-                    {
-                        ExpandoObject d = new ExpandoObject();
-                        int headerIndex = -1;
-                        foreach (Cell cell in row.Select(x => (Cell)x))
-                        {
-                            headerIndex++;
-                            if (headerIndex >= headerNames.Count) break;
-                            var headerName = headerNames[headerIndex];
-                            Type type =
-                                (headers[headerName] = cell.GetDataTypeOtherThanString(workbookPart)
-                                ?? headers[headerName] ?? typeof(string));
-
-                            if (cell == null)
-                            {
-                                ((IDictionary<string, object>)d)[headerName] = type.GetDefault();
-                                continue;
-                            }
-
-                            int? index = (cell.GetCellColIndex() - 1) ?? headerIndex;
-
-                            // fill collapsed columns
-                            if (index > headerIndex)
-                            {
-                                int gapEnd = Math.Min((int)index, headerNames.Count);
-                                headerIndex = Enumerable.Range(headerIndex, gapEnd - headerIndex)
-                                    .Aggregate(headerIndex, (i, n) =>
-                                    {
-                                        ((IDictionary<string, object>)d)[headerNames[i]] =
-                                            (headers[headerNames[i]] = cell.GetDataTypeOtherThanString(workbookPart)
-                                            ?? headers[headerNames[i]] ?? typeof(string)).GetDefault();
-                                        return n + 1;
-                                    });
-                                if (headerIndex >= headerNames.Count) break;
-                                headerName = headerNames[headerIndex];
-                            }
-
-                            object value = null;
-
-                            try
-                            {
-                                value = cell.GetObject(workbookPart);
-                            }
-                            catch { }
-                            ((IDictionary<string, object>)d)[headerName] = value ?? type.GetDefault();
-
-                        }
-                        result[sheet.Key].Add(d);
-                    }
-                }
                 return result;
             }
         }
@@ -705,6 +628,22 @@ namespace Com.H.Excel
         //    this System.IO.Stream inStream,
         //    string sheetName = null, bool noHeaders = false
         //    ) => ParseExcel(inStream, sheetName, noHeaders);
+
+        /// <summary>
+        /// Reads one sheet of an excel document as a sequence of dynamic (ExpandoObject) rows.
+        /// </summary>
+        /// <remarks>
+        /// The first row holds the headers, and each row after it is returned keyed by them.
+        /// Spaces before and after a header's text are dropped. A value belongs to the header
+        /// that sits above it in the sheet, so a column whose header cell is empty is left out.
+        /// Every row has every header as a key, in column order, and a cell the row does not
+        /// have reads as null.
+        /// </remarks>
+        /// <param name="inStream">input stream to the excel document</param>
+        /// <param name="sheetName">the sheet to read, matched ignoring case. The first sheet when null.</param>
+        /// <param name="noHeaders">true when the first row is data. The keys are then column_0, column_1
+        /// and so on, one for each column out to the widest row.</param>
+        /// <exception cref="InvalidDataException">The header row has the same header in two columns.</exception>
         public static IEnumerable<dynamic> ParseExcelSheet(
             this System.IO.Stream inStream,
             string sheetName = null, bool noHeaders = false
@@ -724,74 +663,23 @@ namespace Com.H.Excel
                     :
                     sheets.FirstOrDefault(x => x.Key.EqualsIgnoreCase(sheetName));
 
-                if (sheet.Value == null) yield break;
-
-                Dictionary<string, Type> headers = noHeaders ?
-                         Enumerable.Range(0, sheet.Value.Count() - 1)
-                        .Select(x => $"column_{x}")
-                        .ToDictionary(key => key, value => typeof(string))
-                        : sheet.Value.FirstOrDefault()?.Select(x =>
-                         ((Cell)x).GetText(workbookPart))
-                        .Where(x => !string.IsNullOrEmpty(x))
-                        .ToDictionary(key => key, value => typeof(string));
-
-                if (headers == null || headers.Count < 1) yield break;
-                List<string> headerNames = headers.Keys.ToList();
-
-
-                foreach (Row row in sheet.Value.Skip(noHeaders ? 0 : 1).Cast<Row>())
-                {
-                    ExpandoObject d = new ExpandoObject();
-                    int headerIndex = -1;
-                    foreach (Cell cell in row.Select(x => (Cell)x))
-                    {
-                        headerIndex++;
-                        if (headerIndex >= headerNames.Count) break;
-                        var headerName = headerNames[headerIndex];
-                        Type type =
-                            (headers[headerName] = cell.GetDataTypeOtherThanString(workbookPart)
-                            ?? headers[headerName] ?? typeof(string));
-
-                        if (cell == null)
-                        {
-                            ((IDictionary<string, object>)d)[headerName] = type.GetDefault();
-                            continue;
-                        }
-
-                        int? index = (cell.GetCellColIndex() - 1) ?? headerIndex;
-
-                        // fill collapsed columns
-                        if (index > headerIndex)
-                        {
-                            int gapEnd = Math.Min((int)index, headerNames.Count);
-                            headerIndex = Enumerable.Range(headerIndex, gapEnd - headerIndex)
-                                .Aggregate(headerIndex, (i, n) =>
-                                {
-                                    ((IDictionary<string, object>)d)[headerNames[i]] =
-                                        (headers[headerNames[i]] = cell.GetDataTypeOtherThanString(workbookPart)
-                                        ?? headers[headerNames[i]] ?? typeof(string)).GetDefault();
-                                    return n + 1;
-                                });
-                            if (headerIndex >= headerNames.Count) break;
-                            headerName = headerNames[headerIndex];
-                        }
-
-                        object value = null;
-
-                        try
-                        {
-                            value = cell.GetObject(workbookPart);
-                        }
-                        catch { }
-                        ((IDictionary<string, object>)d)[headerName] = value ?? type.GetDefault();
-
-                    }
-                    yield return d;
-
-                }
+                foreach (var row in ReadDynamicRows(sheet.Value, workbookPart, sheet.Key, noHeaders))
+                    yield return row;
             }
         }
 
+        /// <summary>
+        /// Reads one sheet of an excel document as a sequence of <typeparamref name="T"/>.
+        /// </summary>
+        /// <remarks>
+        /// The first row holds the headers. Each property of <typeparamref name="T"/> is filled from
+        /// the column whose header has the property's name, ignoring case and any spaces around
+        /// the header. Columns whose header matches no property are skipped.
+        /// </remarks>
+        /// <param name="inStream">input stream to the excel document</param>
+        /// <param name="sheetName">the sheet to read, matched ignoring case. The first sheet when null or not found.</param>
+        /// <param name="noHeaders">true when the first row is data. The properties are then filled
+        /// in their declared order: the first from column A, the second from column B and so on.</param>
         public static IEnumerable<T> ParseExcelSheet<T>(
             this System.IO.Stream inStream,
             string sheetName = null,
@@ -813,53 +701,8 @@ namespace Com.H.Excel
                 if (sheet.Equals(default(KeyValuePair<string, SheetData>)))
                     sheet = sheets.FirstOrDefault();
 
-                if (sheet.Equals(default(KeyValuePair<string, SheetData>)) || sheet.Value == null)
-                    yield break;
-                int hIndex = 0;
-                Dictionary<int, PropertyInfo> headers = noHeaders ?
-                        typeof(T).GetCachedProperties()?
-                        .ToDictionary(k => hIndex++, v => v.Info)
-                         : sheet.Value.FirstOrDefault()?
-                        .Select(x => ((Cell)x).GetText(workbookPart))
-                        .LeftJoin(typeof(T).GetCachedProperties(),
-                            e => e?.ToUpperInvariant(),
-                            p => p.Name?.ToUpperInvariant(),
-                            (e, p) => new { Index = hIndex++, p.Info }
-                        ).ToDictionary(k => k.Index, v => v.Info);
-
-                if (headers is null || headers.Count < 1) yield break;
-
-
-                var hCount = headers.Count;
-
-                foreach (Row row in sheet.Value.Skip(noHeaders ? 0 : 1).Cast<Row>())
-                {
-                    T d = Activator.CreateInstance<T>();
-
-                    int index = -1;
-                    foreach (Cell cell in row.Select(x => (Cell)x))
-                    {
-                        if ((index = (cell.GetCellColIndex() - 1) ?? ++index)
-                            >= hCount) break;
-
-                        var pInfo = headers[index];
-                        if (pInfo is null) continue;
-
-                        try
-                        {
-                            var value = cell.GetObject(workbookPart);
-                            if (value == null)
-                            {
-                                pInfo.SetValue(d, pInfo.PropertyType.GetDefault());
-                                continue;
-                            }
-                            pInfo.SetValue(d, value.ConvertTo(pInfo.PropertyType));
-                        }
-                        catch { }
-
-                    }
-                    yield return d;
-                }
+                foreach (T row in ReadTypedRows<T>(sheet.Value, workbookPart, noHeaders))
+                    yield return row;
             }
         }
 
@@ -877,90 +720,194 @@ namespace Com.H.Excel
 
                 if (sheetId == null) return Enumerable.Empty<T>().ToList();
                 var sheet = ((WorksheetPart)workbookPart.GetPartById(sheetId))?.Worksheet?.GetFirstChild<SheetData>();
-                if (sheet == null) return Enumerable.Empty<T>().ToList();
 
-                var headers = sheet.FirstOrDefault()?
-                .Select(x => ((Cell)x).GetText(workbookPart))
-                .LeftJoin(typeof(T).GetCachedProperties(),
-                    e => e?.ToUpperInvariant(),
-                    t => t.Name?.ToUpperInvariant(),
-                    (e, p) => new { Excel = e, PInfo = p.Info }
-                ).ToList();
-
-                if (headers == null || headers.Count < 1) return Enumerable.Empty<T>().ToList();
-
-                List<T> result = new List<T>();
-                foreach (Row row in sheet.Skip(1).Cast<Row>())
-                {
-                    T obj = Activator.CreateInstance<T>();
-                    int lastIndex = 0;
-                    foreach (Cell cell in row.Select(x => (Cell)x))
-                    {
-                        int? index = cell?.GetCellColIndex() ?? lastIndex - 1;
-
-                        // fill collapsed columns
-                        if (index > lastIndex)
-                        {
-                            int gapEnd = Math.Min((int)index, headers.Count);
-                            lastIndex = Enumerable.Range(lastIndex, gapEnd - lastIndex)
-                                    .Aggregate(lastIndex, (i, n) =>
-                                    {
-                                        var pInfoInternal = headers[i]?.PInfo;
-                                        pInfoInternal?.SetValue(obj, pInfoInternal.PropertyType.GetDefault());
-                                        return n + 1;
-                                    });
-                        }
-
-                        if (lastIndex >= headers.Count) break;
-                        var pInfo = headers[lastIndex++].PInfo;
-                        if (pInfo == null) continue;
-                        try
-                        {
-                            var value = cell.GetObject(workbookPart);
-                            if (value == null)
-                            {
-                                pInfo.SetValue(obj, pInfo.PropertyType.GetDefault());
-                                continue;
-                            }
-                            pInfo.SetValue(obj, value.ConvertTo(pInfo.PropertyType));
-
-                        }
-                        catch { }
-
-                    }
-                    result.Add(obj);
-                }
-
-                return result;
+                return ReadTypedRows<T>(sheet, workbookPart, noHeaders: false).ToList();
             }
         }
+
+
+        #region rows and columns
+
+        // Yields the cells of a row together with the zero-based column each one sits in.
+        // The column comes from the cell's reference (r="C5"). A cell without a reference sits
+        // right after the cell before it: files written by WriteExcel carry no references at
+        // all, so in those a cell's column is its position in the row.
+        // Every reader goes through this, for the header row as well as for the data rows, so
+        // that a value is always matched to the header in its own column.
+        private static IEnumerable<(int Column, Cell Cell)> GetCellsWithColumn(this Row row)
+        {
+            int column = -1;
+            foreach (Cell cell in row.Elements<Cell>())
+            {
+                int? fromReference = cell.GetCellColIndex();
+                column = fromReference > 0 ? fromReference.Value - 1 : column + 1;
+                yield return (column, cell);
+            }
+        }
+
+        // Turns a zero-based column back into its letters, for messages: 0 is A, 26 is AA.
+        private static string GetColumnLetters(int column)
+        {
+            string letters = string.Empty;
+            for (int n = column + 1; n > 0; n = (n - 1) / 26)
+                letters = (char)('A' + (n - 1) % 26) + letters;
+            return letters;
+        }
+
+        // Works out the key each column of a sheet is returned under: zero-based column to key.
+        // With headers, a column gets a key only when its cell in the first row has text, and
+        // the key is that text without the spaces around it. A column whose header cell is
+        // empty, holds only spaces, or is not in the file at all, gets none, and the data
+        // under it is left out.
+        // Without headers, every column gets the key column_N, out to the last column that
+        // holds a value in any row.
+        private static Dictionary<int, string> GetColumnKeys(
+            SheetData sheetData, WorkbookPart workbookPart, string sheetName, bool noHeaders)
+        {
+            var keyOfColumn = new Dictionary<int, string>();
+
+            if (noHeaders)
+            {
+                // Cells that only carry formatting don't count, or a stray styled cell far
+                // to the right would add a key for every column up to it.
+                int width = sheetData.Elements<Row>()
+                    .SelectMany(row => row.GetCellsWithColumn())
+                    .Where(x => x.Cell.CellValue != null || x.Cell.InlineString != null)
+                    .Select(x => x.Column + 1)
+                    .DefaultIfEmpty(0)
+                    .Max();
+                for (int column = 0; column < width; column++)
+                    keyOfColumn[column] = $"column_{column}";
+                return keyOfColumn;
+            }
+
+            Row headerRow = sheetData.Elements<Row>().FirstOrDefault();
+            if (headerRow == null) return keyOfColumn;
+
+            var columnOfHeader = new Dictionary<string, int>();
+            foreach (var (column, cell) in headerRow.GetCellsWithColumn())
+            {
+                // Spaces around a header are dropped. They cannot be seen in Excel, and a key
+                // that ends in one cannot be reached through dynamic.
+                string header = cell.GetText(workbookPart)?.Trim();
+                if (string.IsNullOrEmpty(header)) continue;
+
+                // Rows are keyed by header, so a repeated header would leave one of its two
+                // columns with nowhere to go.
+                if (columnOfHeader.TryGetValue(header, out int firstColumn))
+                    throw new InvalidDataException(
+                        $"Sheet '{sheetName}' has the header '{header}' in both column "
+                        + $"{GetColumnLetters(firstColumn)} and column {GetColumnLetters(column)}. "
+                        + "Rows are returned keyed by header, so each header can appear only once.");
+
+                columnOfHeader[header] = column;
+                keyOfColumn[column] = header;
+            }
+            return keyOfColumn;
+        }
+
+        // Reads the rows of one sheet as ExpandoObjects.
+        private static IEnumerable<dynamic> ReadDynamicRows(
+            SheetData sheetData, WorkbookPart workbookPart, string sheetName, bool noHeaders)
+        {
+            if (sheetData == null) yield break;
+
+            Dictionary<int, string> keyOfColumn = GetColumnKeys(sheetData, workbookPart, sheetName, noHeaders);
+            if (keyOfColumn.Count < 1) yield break;
+            string[] keys = keyOfColumn.OrderBy(x => x.Key).Select(x => x.Value).ToArray();
+
+            foreach (Row row in sheetData.Elements<Row>().Skip(noHeaders ? 0 : 1))
+            {
+                ExpandoObject d = new ExpandoObject();
+                var values = (IDictionary<string, object>)d;
+
+                // Every row starts with every key, in column order. A row only has cells for
+                // the columns that hold something, so without this a row that ends early would
+                // come back with keys missing, and reading one of them through dynamic throws.
+                foreach (string key in keys)
+                    values[key] = null;
+
+                foreach (var (column, cell) in row.GetCellsWithColumn())
+                {
+                    // no header above this cell
+                    if (!keyOfColumn.TryGetValue(column, out string key)) continue;
+
+                    try
+                    {
+                        values[key] = cell.GetObject(workbookPart);
+                    }
+                    catch { }
+                }
+                yield return d;
+            }
+        }
+
+        // Works out the property each column of a sheet fills: zero-based column to property,
+        // or to null for a column whose header matches no property.
+        private static Dictionary<int, PropertyInfo> GetColumnProperties<T>(
+            SheetData sheetData, WorkbookPart workbookPart, bool noHeaders)
+        {
+            var properties = typeof(T).GetCachedProperties();
+            var propertyOfColumn = new Dictionary<int, PropertyInfo>();
+
+            if (noHeaders)
+            {
+                for (int column = 0; column < properties.Length; column++)
+                    propertyOfColumn[column] = properties[column].Info;
+                return propertyOfColumn;
+            }
+
+            Row headerRow = sheetData.Elements<Row>().FirstOrDefault();
+            if (headerRow == null) return propertyOfColumn;
+
+            foreach (var (column, cell) in headerRow.GetCellsWithColumn())
+            {
+                string header = cell.GetText(workbookPart)?.Trim().ToUpperInvariant();
+                propertyOfColumn[column] = properties
+                    .FirstOrDefault(p => p.Name.ToUpperInvariant() == header).Info;
+            }
+            return propertyOfColumn;
+        }
+
+        // Reads the rows of one sheet as instances of T.
+        private static IEnumerable<T> ReadTypedRows<T>(
+            SheetData sheetData, WorkbookPart workbookPart, bool noHeaders)
+        {
+            if (sheetData == null) yield break;
+
+            Dictionary<int, PropertyInfo> propertyOfColumn =
+                GetColumnProperties<T>(sheetData, workbookPart, noHeaders);
+            if (propertyOfColumn.Count < 1) yield break;
+
+            foreach (Row row in sheetData.Elements<Row>().Skip(noHeaders ? 0 : 1))
+            {
+                T d = Activator.CreateInstance<T>();
+
+                foreach (var (column, cell) in row.GetCellsWithColumn())
+                {
+                    if (!propertyOfColumn.TryGetValue(column, out PropertyInfo pInfo)
+                        || pInfo is null) continue;
+
+                    try
+                    {
+                        var value = cell.GetObject(workbookPart);
+                        if (value == null)
+                        {
+                            pInfo.SetValue(d, pInfo.PropertyType.GetDefault());
+                            continue;
+                        }
+                        pInfo.SetValue(d, value.ConvertTo(pInfo.PropertyType));
+                    }
+                    catch { }
+                }
+                yield return d;
+            }
+        }
+
+        #endregion
 
 
         #region extract info
-        private static Type GetDataTypeOtherThanString(this Cell cell, WorkbookPart workbookPart)
-        {
-            if (cell?.DataType?.Value != null) return cell.DataType.Value.GetTypeFromOpenXml();
-
-            if (cell?.StyleIndex?.Value == null) return null;
-
-            int? styleIndex = (int?)cell.StyleIndex?.Value;
-            if (styleIndex == null) return null;
-
-            var cellFormats = workbookPart?.WorkbookStylesPart?.Stylesheet?.CellFormats;
-            if (cellFormats == null || styleIndex >= cellFormats.ChildElements.Count) return null;
-
-            CellFormat cellFormat = (CellFormat)cellFormats.ElementAt((int)styleIndex);
-            uint? formatId = cellFormat?.NumberFormatId?.Value;
-            if (formatId == null) return null;
-
-            switch (ResolveFormatCategory(workbookPart, formatId.Value))
-            {
-                case FormatCategory.DateTime: return typeof(DateTime?);
-                case FormatCategory.Integer: return typeof(int?);
-                case FormatCategory.Decimal: return typeof(decimal?);
-                default: return null;
-            }
-        }
         private static string ResolveSharedString(WorkbookPart workbookPart, string indexText)
         {
             var sst = workbookPart?.SharedStringTablePart?.SharedStringTable;

@@ -115,3 +115,11 @@ using (var fileStream = new FileStream(filePath, FileMode.Open, FileAccess.Read,
     }
 }
 ```
+
+#### How columns are matched to headers
+- The first row of a sheet holds the headers. Each value is returned under the header that sits above it, so a column whose header cell is empty is skipped.
+- Spaces before and after a header are dropped, so a header typed as `"Name "` is read as `Name`. Spaces inside a header stay.
+- Every row has every header as a key, in column order. A cell that is empty or missing in the file reads as `null`.
+- Two columns with the same header throw an `InvalidDataException` that names the header and both columns.
+- Pass `noHeaders: true` when the first row is data. The keys are then `column_0`, `column_1` and so on.
+- `ParseExcelSheet<T>` fills each property from the column whose header has the property's name, ignoring case. Columns that match no property are skipped.
